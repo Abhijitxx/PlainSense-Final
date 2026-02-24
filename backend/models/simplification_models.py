@@ -117,7 +117,7 @@ class DocumentMetrics(BaseModel):
     std_semantic_similarity: float = 0.0   # standard deviation
     # ── Module 2: Entity Preservation ──
     entity_preservation_rate: float = 0.0  # % clauses with full entity preservation
-    avg_entity_recall: float = 0.0         # avg fraction of entities found (0-100)
+    avg_entity_recall: float = 0.0         # avg fraction of entities found (0-1)
     avg_numeric_accuracy_pct: float = 0.0  # avg % numeric values preserved
     # ── Module 3: Risk Detection ──
     avg_risk_precision: float = 0.0

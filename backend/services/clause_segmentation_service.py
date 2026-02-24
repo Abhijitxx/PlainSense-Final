@@ -49,6 +49,19 @@ class ClauseSegmentationService:
             logger.info(f"Strategy 1 (numbered): {len(clauses)} clauses")
             return self._finalize(clauses)
 
+        # Detect whether the text already has proper blank-line paragraph breaks.
+        # If it does, paragraph splitting is the most reliable strategy and should
+        # be tried BEFORE Strategies 4 & 5 (which are designed for flat OCR text
+        # with no paragraph separators and would otherwise merge whole paragraphs).
+        has_paragraph_breaks = bool(re.search(r"\n\s*\n", text))
+
+        if has_paragraph_breaks:
+            # Try paragraph splitting early (before OCR reconstruction + strategies 4/5)
+            clauses = self._split_paragraphs(text)
+            if len(clauses) >= 2:
+                logger.info(f"Strategy 6-early (paragraphs, pre-OCR): {len(clauses)} clauses")
+                return self._finalize(clauses)
+
         # Reconstruct paragraphs for OCR/flat text before remaining strategies
         text = self._reconstruct_paragraphs(text)
 

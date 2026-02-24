@@ -19,7 +19,7 @@ Pillow==10.2.0
 # NLP (regex-based entity extraction - no spaCy required)
 
 # Google Gemini API
-google-generativeai==0.3.2
+google-genai
 
 # Async Support
 aiofiles==23.2.1

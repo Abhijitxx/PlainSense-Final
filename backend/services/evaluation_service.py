@@ -232,9 +232,10 @@ class EvaluationService:
         avg_risk_r   = avg("risk_recall")
         avg_risk_f1  = avg("risk_f1")
 
-        # Entity recall & numeric accuracy averages
-        avg_entity_recall      = avg("entity_recall")
-        avg_numeric_accuracy   = avg("numeric_accuracy_pct")
+        # Entity recall: keep as fraction (0-1) to match ClauseMetrics.entity_recall.
+        # The frontend multiplies by 100 itself — do NOT pre-multiply here.
+        avg_entity_recall      = avg("entity_recall")      # fraction, NOT percent
+        avg_numeric_accuracy   = avg("numeric_accuracy_pct")  # already a percent
 
         # System metrics
         total_latency_ms       = sum(m.get("processing_time_ms", 0) for m in clause_metrics_list)
@@ -284,7 +285,7 @@ class EvaluationService:
             "std_semantic_similarity":    round(self._std([m["semantic_similarity"] for m in clause_metrics_list]), 4),
             # ── Module 2 — Entity Preservation ──
             "entity_preservation_rate":   round(entity_rate * 100, 2),
-            "avg_entity_recall":          round(avg_entity_recall * 100, 2),
+            "avg_entity_recall":          round(avg_entity_recall, 4),   # fraction 0-1
             "avg_numeric_accuracy_pct":   round(avg_numeric_accuracy, 2),
             # ── Module 3 — Risk Detection ──
             "avg_risk_precision":         round(avg_risk_p,  4),
@@ -317,15 +318,37 @@ class EvaluationService:
     ) -> Tuple[float, float]:
         """
         Returns (entity_recall, numeric_accuracy_pct).
-        entity_recall      = preserved_count / total_entity_count
+        entity_recall      = preserved_count / total_entity_count  (capped at 1.0)
         numeric_accuracy   = % of numeric values (money/pct/dates/obligations) preserved
         Pass the entity dict from entity_validator_service._extract_critical().
+
+        Matching rules (to prevent false-positive inflation):
+          - money / percentages / obligation_numbers:
+              1. Join all digit groups to form the canonical number string
+                 e.g. "Rs 1,00,000" → digits ["1","00","000"] → canonical "100000"
+                 then require \b100000\b in simplified text.
+              2. Fallback: any individual digit group of length ≥ 2 with \b word boundary.
+              3. Last resort for single-digit values: exact \b word boundary only.
+          - dates: mirror entity_validator._date_present logic (substring + year+month).
+          - party_names: at least one significant content word present (unchanged).
+        Using word-boundary checks eliminates false positives such as "1" matching
+        inside "12", "2024", "18%", etc. — the root cause of recall > 100 %.
         """
         numeric_keys = ['money', 'percentages', 'dates', 'obligation_numbers']
         name_keys    = ['party_names']
 
-        total_numeric = sum(len(original_entities.get(k, [])) for k in numeric_keys)
-        total_names   = sum(len(original_entities.get(k, [])) for k in name_keys)
+        # Deduplicate lists (entity_validator returns sets converted to lists;
+        # guard against any duplicate entries to avoid double-counting)
+        deduped: Dict[str, List] = {}
+        for k in numeric_keys + name_keys:
+            seen: list = []
+            for v in original_entities.get(k, []):
+                if v not in seen:
+                    seen.append(v)
+            deduped[k] = seen
+
+        total_numeric = sum(len(deduped[k]) for k in numeric_keys)
+        total_names   = len(deduped['party_names'])
         total         = total_numeric + total_names
 
         if total == 0:
@@ -337,21 +360,66 @@ class EvaluationService:
         stext = simplified_text.lower()
 
         for k in numeric_keys:
-            for val in original_entities.get(k, []):
-                # Simple substring check — entity_validator has more thorough checks
-                # but for recall metric we just need presence
-                digits = re.findall(r'\d+', val)
-                if any(d in simplified_text for d in digits):
+            for val in deduped[k]:
+                found = False
+
+                if k == 'dates':
+                    # Mirror entity_validator._date_present: substring OR year+month
+                    if val.lower() in stext:
+                        found = True
+                    else:
+                        year_m  = re.search(r'\b(20\d{2}|19\d{2})\b', val)
+                        month_m = re.search(
+                            r'(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)',
+                            val, re.IGNORECASE,
+                        )
+                        if year_m and month_m:
+                            found = (
+                                year_m.group() in simplified_text
+                                and bool(re.search(month_m.group()[:3], simplified_text, re.IGNORECASE))
+                            )
+                else:
+                    # money, percentages, obligation_numbers
+                    digits = re.findall(r'\d+', val)
+                    if digits:
+                        # Step 1: canonical join — most specific check
+                        # e.g. ["1","00","000"] → "100000", ["18"] → "18"
+                        canonical = ''.join(digits)
+                        if re.search(r'\b' + re.escape(canonical) + r'\b', simplified_text):
+                            found = True
+
+                        # Step 2: fallback — any digit group of length ≥ 2 with word boundary
+                        if not found:
+                            significant = [d for d in digits if len(d) >= 2]
+                            if significant and any(
+                                re.search(r'\b' + re.escape(d) + r'\b', simplified_text)
+                                for d in significant
+                            ):
+                                found = True
+
+                        # Step 3: single-digit values — strict word boundary only
+                        if not found and len(digits) == 1 and len(digits[0]) == 1:
+                            if re.search(r'\b' + re.escape(digits[0]) + r'\b', simplified_text):
+                                found = True
+
+                if found:
                     preserved_numeric += 1
 
-        for name in original_entities.get('party_names', []):
-            # At least one key word from the name
+        for name in deduped['party_names']:
+            # At least one significant content word (len > 3) matches with word boundary
             words = [w for w in name.lower().split() if len(w) > 3]
-            if words and any(w in stext for w in words):
+            if words and any(
+                re.search(r'\b' + re.escape(w) + r'\b', stext) for w in words
+            ):
                 preserved_names += 1
 
-        recall           = (preserved_numeric + preserved_names) / total
-        numeric_accuracy = (preserved_numeric / total_numeric * 100) if total_numeric > 0 else 100.0
+        preserved_total  = preserved_numeric + preserved_names
+        # Cap at 1.0 — recall is a fraction, never > 100 %
+        recall           = min(preserved_total / total, 1.0)
+        numeric_accuracy = min(
+            (preserved_numeric / total_numeric * 100) if total_numeric > 0 else 100.0,
+            100.0,
+        )
 
         return round(recall, 4), round(numeric_accuracy, 2)
 
